@@ -264,13 +264,33 @@ def test_merge_publishes_one_complete_snapshot(
     assert state.read_bytes() == original
 
 
+def test_invalid_snapshot_style_preserves_existing_journal(tmp_path: Path) -> None:
+    note = tmp_path / "journal.md"
+    original = b"Existing journal\r\n"
+    note.write_bytes(original)
+    with pytest.raises(ValueError, match="note_style must be markdown or logseq"):
+        append_event(
+            tmp_path,
+            "Detours",
+            datetime(2026, 4, 28),
+            "%H:%M",
+            0,
+            "merge",
+            note_filename_format="journal",
+            note_style="unknown",
+            children=[("lane", "First")],
+        )
+    assert note.read_bytes() == original
+
+
 def test_merge_rejected_at_last_lane_leaves_no_partial_note(
     files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state, note = files
     _run("--agent", "alpha", "start", "First")
     _run("--agent", "beta", "start", "Second")
-    before = state.read_bytes(), note.read_bytes()
+    state_before = state.read_bytes()
+    note_before = note.read_bytes()
     replace = os.replace
 
     def reject_full_snapshot(src, dst):
@@ -281,8 +301,10 @@ def test_merge_rejected_at_last_lane_leaves_no_partial_note(
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", reject_full_snapshot)
         result = CliRunner().invoke(app, ["merge", "--json"])
-    assert result.exit_code != 0 and "Journal is full" in result.output
-    assert (state.read_bytes(), note.read_bytes()) == before
+    assert result.exit_code != 0
+    assert "Journal is full" in result.output
+    assert state.read_bytes() == state_before
+    assert note.read_bytes() == note_before
     assert not note.with_suffix(".md.tmp").exists()
     _run("merge")
     assert note.read_text(encoding="utf-8").count("merge: active lanes") == 1
