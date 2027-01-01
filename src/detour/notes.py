@@ -127,6 +127,9 @@ def _atomic_write(path: Path, text: str, publication: AbstractContextManager[Non
     try:
         with publication:
             os.replace(tmp, path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
+    except Exception as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            exc.add_note(f"Could not remove temporary note: {cleanup_error}")
         raise

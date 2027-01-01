@@ -138,6 +138,43 @@ def test_failed_replacement_preserves_legacy_state_and_note(
     assert note.read_text(encoding="utf-8").count("done: Finished") == 1
 
 
+def test_note_cleanup_failure_preserves_recovery_warning(
+    files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, note = files
+    _run("start", "Parent")
+    _run("into", "Child")
+    original_state = state.read_bytes()
+    original_note = note.read_bytes()
+    replace = os.replace
+    unlink = Path.unlink
+
+    def reject_note_and_restore(source, target):
+        if target == note:
+            raise PermissionError("Note publication denied")
+        if target == state and state.read_bytes() != original_state:
+            raise PermissionError("Restore denied")
+        replace(source, target)
+
+    def reject_cleanup(path, *, missing_ok=False):
+        if path == note.with_suffix(".md.tmp"):
+            raise PermissionError("Cleanup denied")
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", reject_note_and_restore)
+        patch.setattr(Path, "unlink", reject_cleanup)
+        failed = CliRunner().invoke(app, ["done"])
+
+    assert failed.exit_code == 1
+    assert _run("status")["current"] == "Parent"
+    assert note.read_bytes() == original_note
+    output = " ".join(failed.output.split())
+    assert output.startswith("Note and stack recovery failed. Check status before retrying")
+    assert "Restore denied" in output
+    assert "Cleanup denied" in output
+
+
 def test_rejected_first_note_does_not_leave_an_active_stack(
     files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

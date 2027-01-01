@@ -381,6 +381,8 @@ def _agent_name(cfg: DetourConfig, ctx: typer.Context) -> str:
 
 def _fail(exc: Exception) -> Never:
     console.print(f"[red]{exc}[/red]")
+    for note in getattr(exc, "__notes__", ()):
+        console.print(note, style="red", markup=False)
     raise typer.Exit(1)
 
 
