@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, Never
 
 import typer
 from rich.console import Console
@@ -13,7 +16,7 @@ from rich.tree import Tree
 
 from .config import DetourConfig, load_config
 from .notes import append_event
-from .state import DetourState, StateError
+from .state import DetourState, StateError, StateUpdate
 
 app = typer.Typer(help="Track work detours in a small stack and daily Markdown notes.")
 console = Console()
@@ -51,26 +54,14 @@ def _start(
 ) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    try:
-        result = state.start(title, force=force, key=key)
-    except StateError as exc:
-        _fail(exc)
-    if result.created:
-        append_event(
-            cfg.notes_dir,
-            cfg.section_heading,
-            datetime.now(),
-            cfg.time_format,
-            0,
-            "started",
-            title,
-            cfg.note_filename_format,
-            cfg.note_style,
-        )
+    with _transaction(state) as update:
+        result = update.start(title, force=force, key=key)
+        if result.created:
+            _record(cfg, update, result.depth, "started", title)
     _print_result(
         state.agent,
         "start",
-        state.load(),
+        update.stack,
         result.created,
         json_output,
         f"Started: {title}",
@@ -90,26 +81,14 @@ def into_detour(
 def _into(ctx: typer.Context, title: str, key: str | None, json_output: bool) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    try:
-        result = state.push(title, key=key)
-    except StateError as exc:
-        _fail(exc)
-    if result.created:
-        append_event(
-            cfg.notes_dir,
-            cfg.section_heading,
-            datetime.now(),
-            cfg.time_format,
-            result.depth,
-            "detour",
-            title,
-            cfg.note_filename_format,
-            cfg.note_style,
-        )
+    with _transaction(state) as update:
+        result = update.push(title, key=key)
+        if result.created:
+            _record(cfg, update, result.depth, "detour", title)
     _print_result(
         state.agent,
         "into",
-        state.load(),
+        update.stack,
         result.created,
         json_output,
         f"Detour: {title}",
@@ -182,7 +161,8 @@ def reset(
     if not yes:
         _fail(StateError("Pass --yes to reset the active stack."))
     cfg = load_config()
-    _state(cfg, ctx).reset()
+    with _transaction(_state(cfg, ctx)) as update:
+        update.save([])
     console.print("Reset.")
 
 
@@ -282,38 +262,19 @@ def merge(
 ) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    lanes = {
-        agent: [item.title for item in stack]
-        for agent, stack in state.load_all().items()
-        if stack
-    }
-    if not lanes:
-        _fail(StateError("No active agent lanes to merge."))
+    with _transaction(state) as update:
+        lanes = {
+            agent: [item.title for item in stack]
+            for agent, stack in update.agents.items()
+            if stack
+        }
+        if not lanes:
+            _fail(StateError("No active agent lanes to merge."))
 
-    now = datetime.now()
-    note_path = append_event(
-        cfg.notes_dir,
-        cfg.section_heading,
-        now,
-        cfg.time_format,
-        0,
-        "merge",
-        "active lanes",
-        cfg.note_filename_format,
-        cfg.note_style,
-    )
-    for agent, titles in lanes.items():
-        note_path = append_event(
-            cfg.notes_dir,
-            cfg.section_heading,
-            now,
-            cfg.time_format,
-            1,
-            f"lane {agent}",
-            " -> ".join(titles),
-            cfg.note_filename_format,
-            cfg.note_style,
-        )
+        now = datetime.now()
+        note_path = _record(cfg, update, 0, "merge", "active lanes", now)
+        for agent, titles in lanes.items():
+            _record(cfg, update, 1, f"lane {agent}", " -> ".join(titles), now)
 
     if json_output:
         _print_json(
@@ -332,30 +293,14 @@ def merge(
 def _pop_with_event(ctx: typer.Context, action: str, note: str | None, json_output: bool) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    stack = state.load()
-    if not stack:
-        _fail(StateError("No active detour."))
-    depth = len(stack) - 1
-    try:
-        item = state.pop()
-    except StateError as exc:
-        _fail(exc)
-    append_event(
-        cfg.notes_dir,
-        cfg.section_heading,
-        datetime.now(),
-        cfg.time_format,
-        depth,
-        action,
-        note,
-        cfg.note_filename_format,
-        cfg.note_style,
-    )
+    with _transaction(state) as update:
+        item = update.pop()
+        _record(cfg, update, len(update.stack), action, note)
     suffix = f": {note}" if note else ""
     _print_result(
         state.agent,
         action,
-        state.load(),
+        update.stack,
         True,
         json_output,
         f"{action.title()}: {item.title}{suffix}",
@@ -372,21 +317,43 @@ def _append_note(
 ) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    stack = state.load()
-    if not stack:
-        _fail(StateError("No active detour."))
-    append_event(
+    with _transaction(state) as update:
+        stack = update.stack
+        if not stack:
+            _fail(StateError("No active detour."))
+        _record(cfg, update, len(stack) - 1, note_action, message)
+    _print_result(state.agent, result_action, stack, True, json_output, human_message)
+
+
+@contextmanager
+def _transaction(state: DetourState) -> Iterator[StateUpdate]:
+    try:
+        with state.transaction() as update:
+            yield update
+    except (StateError, OSError, ValueError) as exc:
+        _fail(exc)
+
+
+def _record(
+    cfg: DetourConfig,
+    update: StateUpdate,
+    depth: int,
+    action: str,
+    message: str | None,
+    when: datetime | None = None,
+) -> Path:
+    return append_event(
         cfg.notes_dir,
         cfg.section_heading,
-        datetime.now(),
+        when or datetime.now(),
         cfg.time_format,
-        len(stack) - 1,
-        note_action,
+        depth,
+        action,
         message,
         cfg.note_filename_format,
         cfg.note_style,
+        publication=update.publish_with_note(),
     )
-    _print_result(state.agent, result_action, stack, True, json_output, human_message)
 
 
 def _state(cfg: DetourConfig, ctx: typer.Context) -> DetourState:
@@ -401,7 +368,7 @@ def _agent_name(cfg: DetourConfig, ctx: typer.Context) -> str:
     return value
 
 
-def _fail(exc: StateError) -> None:
+def _fail(exc: Exception) -> Never:
     console.print(f"[red]{exc}[/red]")
     raise typer.Exit(1)
 

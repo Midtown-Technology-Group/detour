@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +19,8 @@ def append_event(
     message: str | None = None,
     note_filename_format: str = "%Y-%m-%d",
     note_style: str = "markdown",
+    *,
+    publication: AbstractContextManager[None] | None = None,
 ) -> Path:
     notes_dir.mkdir(parents=True, exist_ok=True)
     note_path = notes_dir / f"{when.strftime(note_filename_format)}.md"
@@ -32,14 +35,13 @@ def append_event(
             action,
             message,
         )
-        _atomic_write(note_path, text)
-        return note_path
-    if note_style != "markdown":
+    elif note_style == "markdown":
+        text = _ensure_section(text, section_heading)
+        line = _format_event(when, time_format, depth, action, message)
+        text = text + line if text.endswith("\n\n") else text.rstrip() + "\n" + line
+    else:
         raise ValueError("note_style must be markdown or logseq")
-    text = _ensure_section(text, section_heading)
-    line = _format_event(when, time_format, depth, action, message)
-    text = text + line if text.endswith("\n\n") else text.rstrip() + "\n" + line
-    _atomic_write(note_path, text)
+    _atomic_write(note_path, text, publication or nullcontext())
     return note_path
 
 
@@ -118,8 +120,13 @@ def _format_logseq_event(
     return f"{indent}- {when.strftime(time_format)} {action}{suffix}\n"
 
 
-def _atomic_write(path: Path, text: str) -> None:
+def _atomic_write(path: Path, text: str, publication: AbstractContextManager[None]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        with publication:
+            os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
