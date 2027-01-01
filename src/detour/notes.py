@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -20,27 +21,30 @@ def append_event(
     note_filename_format: str = "%Y-%m-%d",
     note_style: str = "markdown",
     *,
+    children: Iterable[tuple[str, str]] = (),
     publication: AbstractContextManager[None] | None = None,
 ) -> Path:
+    """Publish one event and its immediate children in one journal replacement."""
     notes_dir.mkdir(parents=True, exist_ok=True)
     note_path = notes_dir / f"{when.strftime(note_filename_format)}.md"
     text = note_path.read_text(encoding="utf-8") if note_path.exists() else ""
-    if note_style == "logseq":
-        text = _append_logseq_event(
-            text,
-            section_heading,
-            when,
-            time_format,
-            depth,
-            action,
-            message,
-        )
-    elif note_style == "markdown":
-        text = _ensure_section(text, section_heading)
-        line = _format_event(when, time_format, depth, action, message)
-        text = text + line if text.endswith("\n\n") else text.rstrip() + "\n" + line
-    else:
-        raise ValueError("note_style must be markdown or logseq")
+    entries = [(depth, action, message)]
+    entries.extend((depth + 1, label, detail) for label, detail in children)
+    for level, label, detail in entries:
+        # Earlier versions wrote and reread the note between lanes. Preserve
+        # text-mode newline conversion for titles containing carriage returns.
+        if level > depth and "\r" in text:
+            text = text.replace("\n", os.linesep).replace("\r\n", "\n").replace("\r", "\n")
+        if note_style == "logseq":
+            text = _append_logseq_event(
+                text, section_heading, when, time_format, level, label, detail
+            )
+        elif note_style == "markdown":
+            text = _ensure_section(text, section_heading)
+            line = _format_event(when, time_format, level, label, detail)
+            text = text + line if text.endswith("\n\n") else text.rstrip() + "\n" + line
+        else:
+            raise ValueError("note_style must be markdown or logseq")
     _atomic_write(note_path, text, publication or nullcontext())
     return note_path
 

@@ -4,12 +4,14 @@
 import json
 import multiprocessing
 import os
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from detour.cli import app
+from detour.notes import append_event
 from detour.state import DetourState
 
 
@@ -204,6 +206,86 @@ def test_merge_never_rewrites_legacy_state(files: tuple[Path, Path]) -> None:
     assert _run("merge")["lanes"] == {"default": ["Parent"]}
     assert state.read_bytes() == original
     assert "lane default: Parent" in note.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("style", ["markdown", "logseq"])
+def test_merge_publishes_one_complete_snapshot(
+    files: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, style: str
+) -> None:
+    state, note = files
+    (tmp_path / "config" / "config.toml").write_text(
+        f'note_style = "{style}"\nnote_filename_format = "journal"\n'
+        'section_heading = "Detours"\ntime_format = "fixed"\n',
+        encoding="utf-8",
+    )
+    state.parent.mkdir()
+    agents = {
+        "alpha": {"stack": [{"title": "One\r\ntwo"}, {"title": "Nested  "}]},
+        "idle": {"stack": []},
+        "beta": {"stack": [{"title": "Last"}]},
+    }
+    original = json.dumps({"agents": agents}).encode()
+    state.write_bytes(original)
+    note.parent.mkdir()
+    note.write_bytes(b"- Detours\r\n\t- Prior\r\n- Other")
+
+    # The established single-event format is the reference for each style.
+    expected = tmp_path / "expected" / note.name
+    expected.parent.mkdir()
+    expected.write_bytes(note.read_bytes())
+    for depth, action, message in [
+        (0, "merge", "active lanes"),
+        (1, "lane alpha", "One\r\ntwo -> Nested  "),
+        (1, "lane beta", "Last"),
+    ]:
+        append_event(
+            expected.parent,
+            "Detours",
+            datetime(2026, 1, 1),
+            "fixed",
+            depth,
+            action,
+            message,
+            "journal",
+            style,
+        )
+
+    replace = os.replace
+    published = []
+
+    def observe(src, dst):
+        if Path(dst) == note:
+            published.append(Path(src).read_bytes())
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", observe)
+    assert _run("merge")["lanes"] == {"alpha": ["One\r\ntwo", "Nested  "], "beta": ["Last"]}
+    assert published == [expected.read_bytes()]
+    assert state.read_bytes() == original
+
+
+def test_merge_rejected_at_last_lane_leaves_no_partial_note(
+    files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, note = files
+    _run("--agent", "alpha", "start", "First")
+    _run("--agent", "beta", "start", "Second")
+    before = state.read_bytes(), note.read_bytes()
+    replace = os.replace
+
+    def reject_full_snapshot(src, dst):
+        if Path(dst) == note and b"lane beta" in Path(src).read_bytes():
+            raise OSError("Journal is full")
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", reject_full_snapshot)
+        result = CliRunner().invoke(app, ["merge", "--json"])
+    assert result.exit_code != 0 and "Journal is full" in result.output
+    assert (state.read_bytes(), note.read_bytes()) == before
+    assert not note.with_suffix(".md.tmp").exists()
+    _run("merge")
+    assert note.read_text(encoding="utf-8").count("merge: active lanes") == 1
 
 
 def test_first_reader_rechecks_when_a_writer_creates_the_lock(
