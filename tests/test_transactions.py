@@ -167,3 +167,49 @@ def test_merge_never_rewrites_legacy_state(files: tuple[Path, Path]) -> None:
     assert _run("merge")["lanes"] == {"default": ["Parent"]}
     assert state.read_bytes() == original
     assert "lane default: Parent" in note.read_text(encoding="utf-8")
+
+
+def test_first_reader_rechecks_when_a_writer_creates_the_lock(
+    files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, _ = files
+    state.parent.mkdir()
+    original = '{"stack":[{"title":"Parent"},{"title":"Child"}]}'
+    state.write_text(original, encoding="utf-8")
+    read_text = Path.read_text
+
+    def read_during_rollback(path, *args, **kwargs):
+        if path == state and not state.with_suffix(".json.lock").exists():
+            # The first writer publishes JSON and then rolls back before the
+            # reader returns the bytes it saw between replacements.
+            state.with_suffix(".json.lock").touch()
+            state.write_text('{"stack":[{"title":"Parent"}]}', encoding="utf-8")
+            provisional = read_text(path, *args, **kwargs)
+            state.write_text(original, encoding="utf-8")
+            return provisional
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_during_rollback)
+    assert _run("status")["current"] == "Child"
+
+
+def test_journal_only_commands_work_with_read_only_state(
+    files: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, note = files
+    state.parent.mkdir()
+    original = b'{"stack":[{"title":"Parent"}]}'
+    state.write_bytes(original)
+    open_file = Path.open
+
+    def read_only(path, mode="r", *args, **kwargs):
+        if path.parent == state.parent and any(flag in mode for flag in "wax+"):
+            raise PermissionError("Read-only state storage")
+        return open_file(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", read_only)
+    assert _run("merge")["lanes"] == {"default": ["Parent"]}
+    assert _run("log", "Still working")["current"] == "Parent"
+    assert state.read_bytes() == original
+    text = note.read_text(encoding="utf-8")
+    assert "lane default: Parent" in text and "note: Still working" in text

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Never
@@ -15,6 +15,7 @@ from rich.console import Console
 from rich.tree import Tree
 
 from .config import DetourConfig, load_config
+from .locking import file_lock
 from .notes import append_event
 from .state import DetourState, StateError, StateUpdate
 
@@ -54,10 +55,10 @@ def _start(
 ) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    with _transaction(state) as update:
+    with _handle_errors(), state.transaction() as update:
         result = update.start(title, force=force, key=key)
         if result.created:
-            _record(cfg, update, result.depth, "started", title)
+            _record_change(cfg, update, result.depth, "started", title)
     _print_result(
         state.agent,
         "start",
@@ -81,10 +82,10 @@ def into_detour(
 def _into(ctx: typer.Context, title: str, key: str | None, json_output: bool) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    with _transaction(state) as update:
+    with _handle_errors(), state.transaction() as update:
         result = update.push(title, key=key)
         if result.created:
-            _record(cfg, update, result.depth, "detour", title)
+            _record_change(cfg, update, result.depth, "detour", title)
     _print_result(
         state.agent,
         "into",
@@ -161,7 +162,7 @@ def reset(
     if not yes:
         _fail(StateError("Pass --yes to reset the active stack."))
     cfg = load_config()
-    with _transaction(_state(cfg, ctx)) as update:
+    with _handle_errors(), _state(cfg, ctx).transaction() as update:
         update.save([])
     console.print("Reset.")
 
@@ -262,19 +263,20 @@ def merge(
 ) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    with _transaction(state) as update:
+    with _handle_errors(), state.snapshot() as agents:
         lanes = {
             agent: [item.title for item in stack]
-            for agent, stack in update.agents.items()
+            for agent, stack in agents.items()
             if stack
         }
         if not lanes:
             _fail(StateError("No active agent lanes to merge."))
 
         now = datetime.now()
-        note_path = _record(cfg, update, 0, "merge", "active lanes", now)
-        for agent, titles in lanes.items():
-            _record(cfg, update, 1, f"lane {agent}", " -> ".join(titles), now)
+        with file_lock(cfg.notes_dir / ".detour.lock"):
+            note_path = _record(cfg, 0, "merge", "active lanes", now)
+            for agent, titles in lanes.items():
+                _record(cfg, 1, f"lane {agent}", " -> ".join(titles), now)
 
     if json_output:
         _print_json(
@@ -293,9 +295,9 @@ def merge(
 def _pop_with_event(ctx: typer.Context, action: str, note: str | None, json_output: bool) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    with _transaction(state) as update:
+    with _handle_errors(), state.transaction() as update:
         item = update.pop()
-        _record(cfg, update, len(update.stack), action, note)
+        _record_change(cfg, update, len(update.stack), action, note)
     suffix = f": {note}" if note else ""
     _print_result(
         state.agent,
@@ -317,30 +319,39 @@ def _append_note(
 ) -> None:
     cfg = load_config()
     state = _state(cfg, ctx)
-    with _transaction(state) as update:
-        stack = update.stack
+    with _handle_errors(), state.snapshot() as agents:
+        stack = agents.get(state.agent, [])
         if not stack:
             _fail(StateError("No active detour."))
-        _record(cfg, update, len(stack) - 1, note_action, message)
+        with file_lock(cfg.notes_dir / ".detour.lock"):
+            _record(cfg, len(stack) - 1, note_action, message)
     _print_result(state.agent, result_action, stack, True, json_output, human_message)
 
 
 @contextmanager
-def _transaction(state: DetourState) -> Iterator[StateUpdate]:
+def _handle_errors() -> Iterator[None]:
     try:
-        with state.transaction() as update:
-            yield update
+        yield
     except (StateError, OSError, ValueError) as exc:
         _fail(exc)
 
 
+def _record_change(
+    cfg: DetourConfig, update: StateUpdate, depth: int, action: str, message: str | None
+) -> None:
+    # Always take the state lock before the journal lock.
+    with file_lock(cfg.notes_dir / ".detour.lock"):
+        _record(cfg, depth, action, message, publication=update.publish_with_note())
+
+
 def _record(
     cfg: DetourConfig,
-    update: StateUpdate,
     depth: int,
     action: str,
     message: str | None,
     when: datetime | None = None,
+    *,
+    publication: AbstractContextManager[None] | None = None,
 ) -> Path:
     return append_event(
         cfg.notes_dir,
@@ -352,7 +363,7 @@ def _record(
         message,
         cfg.note_filename_format,
         cfg.note_style,
-        publication=update.publish_with_note(),
+        publication=publication,
     )
 
 

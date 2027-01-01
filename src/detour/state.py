@@ -5,17 +5,12 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
 
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
-
+from .locking import file_lock
 from .models import StackItem, TransitionResult
 
 
@@ -26,20 +21,34 @@ class StateError(RuntimeError):
 class DetourState:
     def __init__(self, path: Path, agent: str = "default") -> None:
         self.path = path
+        self.lock_path = path.with_suffix(path.suffix + ".lock")
         self.agent = _normalize_agent(agent)
 
     def load(self) -> list[StackItem]:
         return self.load_all().get(self.agent, [])
 
     def load_all(self) -> dict[str, list[StackItem]]:
-        with self._lock(read_only=True):
-            return self._read_all()
+        with self.snapshot() as agents:
+            return agents
+
+    @contextmanager
+    def snapshot(self) -> Iterator[dict[str, list[StackItem]]]:
+        """Read without requiring write access to a legacy state directory."""
+        if not self.lock_path.exists():
+            agents = self._read_all()
+            # A first writer may have created the lock during the read. In
+            # that case discard the possibly provisional snapshot and wait.
+            if not self.lock_path.exists():
+                yield agents
+                return
+        with file_lock(self.lock_path, read_only=True):
+            yield self._read_all()
 
     def _read_all(self) -> dict[str, list[StackItem]]:
-        if not self.path.exists():
-            return {}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
         except json.JSONDecodeError as exc:
             raise StateError(f"State file is not valid JSON: {self.path}") from exc
         if not isinstance(data, dict):
@@ -55,27 +64,9 @@ class DetourState:
         return {"default": _stack_from_payload(data)}
 
     @contextmanager
-    def _lock(self, *, read_only: bool = False) -> Iterator[None]:
-        # Replacing stack.json would detach a lock on it. Keep the sibling
-        # in place and let the OS release the lock when the handle closes.
-        path = self.path.with_suffix(self.path.suffix + ".lock")
-        if read_only and not path.exists():
-            yield
-            return
-        if not read_only:
-            path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("rb" if read_only else "a+b") as lock:
-            if sys.platform == "win32":
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
-
-    @contextmanager
     def transaction(self) -> Iterator[StateUpdate]:
         """Hold the same lock from the first read through both replacements."""
-        with self._lock():
+        with file_lock(self.lock_path):
             update = StateUpdate(self)
             try:
                 yield update
