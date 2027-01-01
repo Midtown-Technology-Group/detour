@@ -83,6 +83,15 @@ detour merge
 All agent stacks share the same state file, but each agent has an independent
 active chain. Existing single-stack state files load as the `default` agent.
 
+Commands coordinate through `stack.json.lock` beside the state file and
+`.detour.lock` in the notes directory. Leave these files in place. The
+operating system releases the locks when the command exits.
+
+If a note write fails, `detour` keeps the previous stack so you can correct the
+problem and retry. The stack and journal are separate files. If the process is
+interrupted or reports a recovery failure, check `detour status` and the daily
+note before retrying `done` or `back`.
+
 Use `detour merge` to append a road-themed snapshot of all active agent lanes to
 today's daily note without changing any stack state.
 
