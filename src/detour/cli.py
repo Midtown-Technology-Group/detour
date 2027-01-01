@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -264,19 +264,14 @@ def merge(
     cfg = load_config()
     state = _state(cfg, ctx)
     with _handle_errors(), state.snapshot() as agents:
-        lanes = {
-            agent: [item.title for item in stack]
-            for agent, stack in agents.items()
-            if stack
-        }
+        lanes = {agent: [item.title for item in stack] for agent, stack in agents.items() if stack}
         if not lanes:
             _fail(StateError("No active agent lanes to merge."))
 
         now = datetime.now()
         with file_lock(cfg.notes_dir / ".detour.lock"):
-            note_path = _record(cfg, 0, "merge", "active lanes", now)
-            for agent, titles in lanes.items():
-                _record(cfg, 1, f"lane {agent}", " -> ".join(titles), now)
+            children = ((f"lane {agent}", " -> ".join(titles)) for agent, titles in lanes.items())
+            note_path = _record(cfg, 0, "merge", "active lanes", now, children=children)
 
     if json_output:
         _print_json(
@@ -351,6 +346,7 @@ def _record(
     message: str | None,
     when: datetime | None = None,
     *,
+    children: Iterable[tuple[str, str]] = (),
     publication: AbstractContextManager[None] | None = None,
 ) -> Path:
     return append_event(
@@ -363,6 +359,7 @@ def _record(
         message,
         cfg.note_filename_format,
         cfg.note_style,
+        children=children,
         publication=publication,
     )
 

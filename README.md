@@ -92,8 +92,9 @@ problem and retry. The stack and journal are separate files. If the process is
 interrupted or reports a recovery failure, check `detour status` and the daily
 note before retrying `done` or `back`.
 
-Use `detour merge` to append a road-themed snapshot of all active agent lanes to
-today's daily note without changing any stack state.
+`detour merge` appends all active agent lanes to today's daily note in one
+write. If the journal replacement fails, the previous note stays intact and
+you can retry the merge. The command leaves all stacks unchanged.
 
 ## Files
 

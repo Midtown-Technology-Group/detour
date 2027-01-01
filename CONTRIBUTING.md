@@ -15,6 +15,10 @@ python -m mypy src/detour
 
 The package exposes the `detour` console script through `pyproject.toml`.
 
+The SonarQube workflow measures the PR head in a separate test job and
+passes its coverage report to the scanner. Where a scanner credential is
+available, the required scan waits for the project's quality gate.
+
 ## Pull Requests
 
 - Keep changes small and reviewable.
